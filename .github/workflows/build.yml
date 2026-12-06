@@ -1,0 +1,181 @@
+name: Build APK
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Generate project files
+        run: |
+          mkdir -p app/src/main/java/com/example/clockuniform app/src/main/assets app/src/main/res/values
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement {
+              repositories { google(); mavenCentral(); maven { url 'https://api.xposed.info/' } }
+          }
+          rootProject.name = "ClockUniform"
+          include ':app'
+          EOF
+
+          cat > build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' apply false }
+          EOF
+
+          cat > gradle.properties <<'EOF'
+          android.useAndroidX=true
+          org.gradle.jvmargs=-Xmx2g
+          EOF
+
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' }
+          android {
+              namespace 'com.example.clockuniform'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'com.example.clockuniform'
+                  minSdk 26
+                  targetSdk 34
+                  versionCode 1
+                  versionName '1.0'
+              }
+              compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+          }
+          dependencies { compileOnly 'de.robv.android.xposed:api:82' }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <application android:label="Clock Uniform" android:allowBackup="false">
+                  <meta-data android:name="xposedmodule" android:value="true" />
+                  <meta-data android:name="xposeddescription" android:value="Samakan font jam dan menit di lockscreen ColorOS" />
+                  <meta-data android:name="xposedminversion" android:value="93" />
+                  <meta-data android:name="xposedscope" android:resource="@array/xposed_scope" />
+              </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/res/values/arrays.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <string-array name="xposed_scope">
+                  <item>com.android.systemui</item>
+              </string-array>
+          </resources>
+          EOF
+
+          echo "com.example.clockuniform.ClockHook" > app/src/main/assets/xposed_init
+
+          cat > app/src/main/java/com/example/clockuniform/ClockHook.java <<'EOF'
+          package com.example.clockuniform;
+
+          import android.graphics.Typeface;
+          import android.widget.TextView;
+
+          import java.lang.ref.WeakReference;
+
+          import de.robv.android.xposed.IXposedHookLoadPackage;
+          import de.robv.android.xposed.XC_MethodHook;
+          import de.robv.android.xposed.XposedBridge;
+          import de.robv.android.xposed.XposedHelpers;
+          import de.robv.android.xposed.callbacks.XC_LoadPackage;
+
+          public class ClockHook implements IXposedHookLoadPackage {
+              private static final String TAG = "ClockUniform";
+              private static final String VIEW = "com.oplus.systemui.shared.clocks.RedHorizontalSingleClockView";
+
+              private static WeakReference<TextView> hour;
+              private static WeakReference<TextView> minute;
+              private static boolean syncing = false;
+
+              @Override
+              public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) {
+                  if (!lpparam.packageName.equals("com.android.systemui")) return;
+
+                  final XC_MethodHook bindAndSync = new XC_MethodHook() {
+                      @Override
+                      protected void afterHookedMethod(MethodHookParam p) {
+                          try {
+                              Object v = p.thisObject;
+                              hour = new WeakReference<>((TextView) XposedHelpers.getObjectField(v, "tvHour"));
+                              minute = new WeakReference<>((TextView) XposedHelpers.getObjectField(v, "tvMinute"));
+                              sync();
+                          } catch (Throwable t) {
+                              XposedBridge.log(TAG + ": bind " + t);
+                          }
+                      }
+                  };
+
+                  try {
+                      Class<?> c = XposedHelpers.findClass(VIEW, lpparam.classLoader);
+                      for (String m : new String[]{"onFinishInflate", "onAttachedToWindow", "onConfigChanged", "refresh"}) {
+                          try {
+                              XposedBridge.hookAllMethods(c, m, bindAndSync);
+                          } catch (Throwable t) {
+                              XposedBridge.log(TAG + ": skip " + m + " " + t);
+                          }
+                      }
+                      XposedBridge.hookAllMethods(c, "setTextFont", bindAndSync);
+                      XposedBridge.hookAllMethods(c, "setTextFont$1", bindAndSync);
+                      XposedBridge.log(TAG + ": hooked " + VIEW);
+                  } catch (Throwable t) {
+                      XposedBridge.log(TAG + ": class not found: " + t);
+                  }
+
+                  XposedHelpers.findAndHookMethod(TextView.class, "setFontVariationSettings", String.class,
+                          new XC_MethodHook() {
+                              @Override
+                              protected void afterHookedMethod(MethodHookParam p) {
+                                  if (syncing) return;
+                                  TextView h = hour == null ? null : hour.get();
+                                  TextView m = minute == null ? null : minute.get();
+                                  if (p.thisObject == h || p.thisObject == m) sync();
+                              }
+                          });
+              }
+
+              private static void sync() {
+                  TextView h = hour == null ? null : hour.get();
+                  TextView m = minute == null ? null : minute.get();
+                  if (h == null || m == null || syncing) return;
+                  syncing = true;
+                  try {
+                      Typeface tf = m.getTypeface();
+                      if (tf != null && h.getTypeface() != tf) h.setTypeface(tf);
+                      String var = m.getFontVariationSettings();
+                      if (var != null && !var.equals(h.getFontVariationSettings())) {
+                          h.setFontVariationSettings(var);
+                      }
+                      h.invalidate();
+                  } catch (Throwable t) {
+                      XposedBridge.log(TAG + ": sync " + t);
+                  } finally {
+                      syncing = false;
+                  }
+              }
+          }
+          EOF
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: android-actions/setup-android@v3
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.9
+
+      - name: Build debug APK
+        run: gradle assembleDebug --no-daemon
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ClockUniform-debug
+          path: app/build/outputs/apk/debug/*.apk
+          
