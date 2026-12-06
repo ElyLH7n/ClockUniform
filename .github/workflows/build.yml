@@ -39,8 +39,8 @@ jobs:
                   applicationId 'com.example.clockuniform'
                   minSdk 26
                   targetSdk 34
-                  versionCode 1
-                  versionName '1.0'
+                  versionCode 2
+                  versionName '1.1'
               }
               compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
           }
@@ -74,9 +74,13 @@ jobs:
           package com.example.clockuniform;
 
           import android.graphics.Typeface;
+          import android.view.View;
+          import android.view.ViewGroup;
+          import android.widget.TextClock;
           import android.widget.TextView;
 
-          import java.lang.ref.WeakReference;
+          import java.util.ArrayList;
+          import java.util.List;
 
           import de.robv.android.xposed.IXposedHookLoadPackage;
           import de.robv.android.xposed.XC_MethodHook;
@@ -86,75 +90,142 @@ jobs:
 
           public class ClockHook implements IXposedHookLoadPackage {
               private static final String TAG = "ClockUniform";
-              private static final String VIEW = "com.oplus.systemui.shared.clocks.RedHorizontalSingleClockView";
 
-              private static WeakReference<TextView> hour;
-              private static WeakReference<TextView> minute;
+              private static final String BIG_TEXT = "com.oplus.keyguard.clock.big.widget.MyCustomizedTextView";
+              private static final String BIG_TIME = "com.oplus.keyguard.clock.big.ui.view.ClockTimeView";
+              private static final String RED_VIEW = "com.oplus.systemui.shared.clocks.RedHorizontalSingleClockView";
+              private static final String RED_TEXT = "com.oplus.systemui.shared.clocks.RedTextClock";
+
               private static boolean syncing = false;
+              private static boolean loggedFail = false;
+              private static String lastLog = "";
 
               @Override
               public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) {
                   if (!lpparam.packageName.equals("com.android.systemui")) return;
+                  XposedBridge.log(TAG + ": loaded in systemui");
 
-                  final XC_MethodHook bindAndSync = new XC_MethodHook() {
+                  final XC_MethodHook h = new XC_MethodHook() {
                       @Override
                       protected void afterHookedMethod(MethodHookParam p) {
-                          try {
-                              Object v = p.thisObject;
-                              hour = new WeakReference<>((TextView) XposedHelpers.getObjectField(v, "tvHour"));
-                              minute = new WeakReference<>((TextView) XposedHelpers.getObjectField(v, "tvMinute"));
-                              sync();
-                          } catch (Throwable t) {
-                              XposedBridge.log(TAG + ": bind " + t);
-                          }
+                          onChanged(p.thisObject);
                       }
                   };
 
                   try {
-                      Class<?> c = XposedHelpers.findClass(VIEW, lpparam.classLoader);
-                      for (String m : new String[]{"onFinishInflate", "onAttachedToWindow", "onConfigChanged", "refresh"}) {
-                          try {
-                              XposedBridge.hookAllMethods(c, m, bindAndSync);
-                          } catch (Throwable t) {
-                              XposedBridge.log(TAG + ": skip " + m + " " + t);
-                          }
-                      }
-                      XposedBridge.hookAllMethods(c, "setTextFont", bindAndSync);
-                      XposedBridge.hookAllMethods(c, "setTextFont$1", bindAndSync);
-                      XposedBridge.log(TAG + ": hooked " + VIEW);
+                      XposedHelpers.findAndHookMethod(TextView.class, "setFontVariationSettings", String.class, h);
+                      XposedHelpers.findAndHookMethod(TextView.class, "setTypeface", Typeface.class, h);
+                      XposedHelpers.findAndHookMethod(TextView.class, "setTypeface", Typeface.class, int.class, h);
+                      XposedBridge.log(TAG + ": hooks installed");
                   } catch (Throwable t) {
-                      XposedBridge.log(TAG + ": class not found: " + t);
+                      XposedBridge.log(TAG + ": hook failed " + t);
                   }
-
-                  XposedHelpers.findAndHookMethod(TextView.class, "setFontVariationSettings", String.class,
-                          new XC_MethodHook() {
-                              @Override
-                              protected void afterHookedMethod(MethodHookParam p) {
-                                  if (syncing) return;
-                                  TextView h = hour == null ? null : hour.get();
-                                  TextView m = minute == null ? null : minute.get();
-                                  if (p.thisObject == h || p.thisObject == m) sync();
-                              }
-                          });
+                  try {
+                      XposedHelpers.findAndHookMethod(TextView.class, "setText",
+                              CharSequence.class, TextView.BufferType.class, boolean.class, int.class, h);
+                  } catch (Throwable t) {
+                      XposedBridge.log(TAG + ": setText hook skipped " + t);
+                  }
               }
 
-              private static void sync() {
-                  TextView h = hour == null ? null : hour.get();
-                  TextView m = minute == null ? null : minute.get();
-                  if (h == null || m == null || syncing) return;
+              private static void onChanged(Object o) {
+                  if (syncing || !(o instanceof TextView)) return;
+                  try {
+                      String cn = o.getClass().getName();
+                      if (cn.equals(BIG_TEXT)) {
+                          syncBig((View) o);
+                      } else if (o instanceof TextClock || cn.equals(RED_TEXT)) {
+                          syncRed((View) o);
+                      }
+                  } catch (Throwable t) {
+                      if (!loggedFail) {
+                          loggedFail = true;
+                          XposedBridge.log(TAG + ": " + t);
+                      }
+                  }
+              }
+
+              private static View findParent(View v, String className) {
+                  Object p = v.getParent();
+                  int guard = 0;
+                  while (p instanceof View && guard++ < 12) {
+                      if (p.getClass().getName().equals(className)) return (View) p;
+                      p = ((View) p).getParent();
+                  }
+                  return null;
+              }
+
+              private static void collect(View root, List<TextView> out) {
+                  if (root instanceof TextView) out.add((TextView) root);
+                  if (root instanceof ViewGroup) {
+                      ViewGroup g = (ViewGroup) root;
+                      for (int i = 0; i < g.getChildCount(); i++) collect(g.getChildAt(i), out);
+                  }
+              }
+
+              private static void syncBig(View any) {
+                  View ctv = findParent(any, BIG_TIME);
+                  if (ctv == null) return;
+                  Object hc = XposedHelpers.callMethod(ctv, "getTimeHourContainer");
+                  Object mc = XposedHelpers.callMethod(ctv, "getTimeMinutesContainer");
+                  if (!(hc instanceof View) || !(mc instanceof View)) return;
+
+                  List<TextView> hours = new ArrayList<>();
+                  List<TextView> mins = new ArrayList<>();
+                  collect((View) hc, hours);
+                  collect((View) mc, mins);
+                  apply(hours, mins);
+              }
+
+              private static void syncRed(View any) {
+                  View root = findParent(any, RED_VIEW);
+                  if (root == null) return;
+                  Object hv = XposedHelpers.getObjectField(root, "tvHour");
+                  Object mv = XposedHelpers.getObjectField(root, "tvMinute");
+                  if (!(hv instanceof TextView) || !(mv instanceof TextView)) return;
+                  List<TextView> hours = new ArrayList<>();
+                  List<TextView> mins = new ArrayList<>();
+                  hours.add((TextView) hv);
+                  mins.add((TextView) mv);
+                  apply(hours, mins);
+              }
+
+              private static void apply(List<TextView> hours, List<TextView> mins) {
+                  TextView ref = null;
+                  for (TextView m : mins) {
+                      if (m.getFontVariationSettings() != null) { ref = m; break; }
+                  }
+                  if (ref == null) {
+                      for (TextView m : mins) {
+                          if (m.getTypeface() != null) { ref = m; break; }
+                      }
+                  }
+                  if (ref == null) return;
+
+                  Typeface tf = ref.getTypeface();
+                  String var = ref.getFontVariationSettings();
+
                   syncing = true;
                   try {
-                      Typeface tf = m.getTypeface();
-                      if (tf != null && h.getTypeface() != tf) h.setTypeface(tf);
-                      String var = m.getFontVariationSettings();
-                      if (var != null && !var.equals(h.getFontVariationSettings())) {
-                          h.setFontVariationSettings(var);
+                      for (TextView h : hours) {
+                          boolean changed = false;
+                          if (tf != null && h.getTypeface() != tf) {
+                              h.setTypeface(tf);
+                              changed = true;
+                          }
+                          if (var != null && !var.equals(h.getFontVariationSettings())) {
+                              h.setFontVariationSettings(var);
+                              changed = true;
+                          }
+                          if (changed) h.requestLayout();
                       }
-                      h.invalidate();
-                  } catch (Throwable t) {
-                      XposedBridge.log(TAG + ": sync " + t);
                   } finally {
                       syncing = false;
+                  }
+                  String now = String.valueOf(var);
+                  if (!now.equals(lastLog)) {
+                      lastLog = now;
+                      XposedBridge.log(TAG + ": hour -> minute style, variation=" + now);
                   }
               }
           }
